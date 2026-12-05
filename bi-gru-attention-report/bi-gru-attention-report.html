@@ -424,6 +424,7 @@
     <div class="toc-title">目录</div>
     <ol>
       <li><a href="#overview">0 · 证据等级与覆盖范围</a></li>
+      <li><a href="#build">0+ · 算法到底怎么搭起来</a></li>
       <li><a href="#epivan">1 · EPIVAN</a></li>
       <li class="sub"><a href="#epivan-l1">第一层 · 问题定位</a></li>
       <li class="sub"><a href="#epivan-l2">第二层 · 方法拆解</a></li>
@@ -493,6 +494,209 @@
       <div class="callout warn">
         <div class="callout-title">三个重要的“未获取”</div>
         <p>① EPIVAN 的 AUROC/AUPR 结果表在原文中以图片/表格形式存在，本次可获取文本流在结果段被截断，<strong>具体数值未获取</strong>。② DeepGRP 的逐类 MCC 表未获取，只能确认摘要中的“约 20% 提升”。③ MFPred 的结果表未获取。上述位置均不写猜测值。</p>
+      </div>
+    </section>
+
+    <!-- ================= 0+. BUILD FROM SCRATCH ================= -->
+    <section class="chapter" id="build">
+      <div class="chapter-head">
+        <div class="chapter-no">00+</div>
+        <h2>先导：算法到底是怎么一步步搭起来的</h2>
+      </div>
+
+      <p>前面是按论文拆，这一节按“从零搭”讲。先搭一个能跑通的通用骨架：<strong>DNA → 编码 → 局部特征 → Bi-GRU → Attention → 分类头</strong>；再把六篇论文看成这个骨架的变体。这样你看到论文里的模块时，知道它插在哪个位置、张量怎么变。</p>
+
+      <div class="callout">
+        <div class="callout-title">先记住一句话</div>
+        <p>Bi-GRU + Attention 不是两个孤立算法，而是一条流水线上的两个工位：<strong>Bi-GRU 把序列变成“每个位置一个上下文向量”，Attention 把这些位置向量压成“一个整段序列向量”</strong>，最后分类头只处理这一个向量。</p>
+      </div>
+
+      <h3>第 1 步：先定接口，不要先写层</h3>
+      <p>搭建任何模型，先写清楚输入输出，再决定中间放什么。</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>接口</th><th>示例</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td>输入 <code>x</code></td><td><code>[B, L]</code> 的整数 token</td><td>B=batch，L=序列长度；A/C/G/T/N 映射为 1/2/3/4/0，0 留给 padding。</td></tr>
+            <tr><td>标签 <code>y</code></td><td><code>[B]</code></td><td>二分类用 0/1；多分类用类别索引。</td></tr>
+            <tr><td>输出 <code>logits</code></td><td><code>[B, 1]</code> 或 <code>[B, C]</code></td><td>输出 logits，不要在模型里先 sigmoid；交给损失函数。</td></tr>
+            <tr><td>损失</td><td>BCEWithLogitsLoss / CrossEntropyLoss</td><td>前者自带 sigmoid，数值更稳；后者自带 softmax。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>第 2 步：六块积木，按顺序拼</h3>
+      <div class="grid2">
+        <div class="card">
+          <div class="card-title">① 编码层：把字母变成向量</div>
+          <p>两种常见做法：<strong>one-hot</strong> <code>[B, L, 4]</code>，或 <strong>Embedding</strong> <code>[B, L, d]</code>。Embedding 更省内存、可训练；one-hot 更适合直接接 CNN。论文里 EPIVAN 用 6-mer + dna2vec，DeepGRP 用 5 维 one-hot，DPNN 用整数 Embedding。</p>
+        </div>
+        <div class="card">
+          <div class="card-title">② 局部模块：CNN（可选）</div>
+          <p>在序列上滑窗，学 motif。PyTorch 的 <code>Conv1d</code> 要求 <code>[B, C, L]</code>，所以 Embedding 输出 <code>[B, L, d]</code> 要先 <code>transpose(1, 2)</code>。CNN 还能把序列长度缩短，降低 Bi-GRU 的计算量。</p>
+        </div>
+        <div class="card">
+          <div class="card-title">③ 序列模块：Bi-GRU</div>
+          <p><code>nn.GRU(input_size, hidden_size, batch_first=True, bidirectional=True)</code>。输出 <code>[B, L, 2H]</code>：前向 H 维 + 后向 H 维，默认<strong>拼接</strong>。这一步把每个位置变成“带左右上下文”的向量。</p>
+        </div>
+        <div class="card">
+          <div class="card-title">④ 池化模块：Attention</div>
+          <p>给每个位置打分 <code>score</code>，softmax 成权重 <code>α</code>，再加权求和：<code>z = Σ α_t h_t</code>。输出 <code>[B, 2H]</code>。它替代 mean pooling，让模型自己决定“看哪里”。</p>
+        </div>
+        <div class="card">
+          <div class="card-title">⑤ 分类头：MLP</div>
+          <p><code>Linear(2H → 64) → ReLU → Dropout → Linear(64 → 1 或 C)</code>。输出 logits。二分类不要在这里加 sigmoid，否则和 <code>BCEWithLogitsLoss</code> 重复。</p>
+        </div>
+        <div class="card">
+          <div class="card-title">⑥ 训练循环：损失 + 反向传播</div>
+          <p>前向 → 算 loss → <code>zero_grad</code> → <code>backward</code> → <code>step</code>。先用 100 个样本过拟合，确认模型能学会，再上全量数据。</p>
+        </div>
+      </div>
+
+      <h3>第 3 步：把形状追一遍（最重要）</h3>
+      <p>以 <code>B=8, L=200, d=32, H=64</code> 为例。搭模型时，建议你把这张表写在纸上，每加一层就填一行。</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>阶段</th><th>操作</th><th>输出形状</th><th>要点</th></tr></thead>
+          <tbody>
+            <tr><td>输入</td><td>token IDs</td><td><code>[8, 200]</code></td><td>0 是 padding，1–4 是 A/C/G/T</td></tr>
+            <tr><td>编码</td><td><code>nn.Embedding(5, 32)</code></td><td><code>[8, 200, 32]</code></td><td>每个碱基变成 32 维</td></tr>
+            <tr><td>转置</td><td><code>transpose(1, 2)</code></td><td><code>[8, 32, 200]</code></td><td>Conv1d 要 channel 在前</td></tr>
+            <tr><td>卷积</td><td><code>Conv1d(32, 64, k=8, pad=4)</code></td><td><code>[8, 64, 200]</code></td><td>padding 保持长度</td></tr>
+            <tr><td>池化</td><td><code>MaxPool1d(2)</code></td><td><code>[8, 64, 100]</code></td><td>长度减半</td></tr>
+            <tr><td>转回</td><td><code>transpose(1, 2)</code></td><td><code>[8, 100, 64]</code></td><td>Bi-GRU 要 <code>[B, L, d]</code></td></tr>
+            <tr><td>Bi-GRU</td><td><code>GRU(64, 64, bidirectional=True)</code></td><td><code>[8, 100, 128]</code></td><td>64 前向 + 64 后向，拼接</td></tr>
+            <tr><td>打分</td><td><code>Linear(128, 1)</code></td><td><code>[8, 100, 1]</code> → <code>[8, 100]</code></td><td>每个位置一个分数</td></tr>
+            <tr><td>归一化</td><td><code>softmax(dim=1)</code></td><td><code>[8, 100]</code></td><td>沿<strong>序列维</strong>归一化，和为 1</td></tr>
+            <tr><td>加权求和</td><td><code>Σ α_t h_t</code></td><td><code>[8, 128]</code></td><td>整段序列变成一个向量</td></tr>
+            <tr><td>分类</td><td><code>Linear(128, 1)</code></td><td><code>[8, 1]</code></td><td>输出 logit</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>第 4 步：可运行的最小实现</h3>
+      <p>下面这段代码是“通用骨架”的最小版本，故意不堆技巧，方便你逐行对照形状。把 <code>vocab_size=5</code>、<code>L=200</code> 换成你的任务即可。</p>
+      <pre><code>import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class DNAEncoder(nn.Module):
+    def __init__(self, vocab_size=5, embed_dim=32):
+        super().__init__()
+        self.embed = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
+
+    def forward(self, x):
+        # x: [B, L] -> [B, L, d]
+        return self.embed(x)
+
+
+class CNNBlock(nn.Module):
+    def __init__(self, in_dim=32, filters=64, kernel=8):
+        super().__init__()
+        self.conv = nn.Conv1d(in_dim, filters, kernel, padding=kernel // 2)
+        self.pool = nn.MaxPool1d(2)
+
+    def forward(self, x):
+        # x: [B, L, d] -> [B, d, L] for Conv1d
+        x = x.transpose(1, 2)
+        x = F.relu(self.conv(x))       # [B, filters, L]
+        x = self.pool(x)               # [B, filters, L/2]
+        return x.transpose(1, 2)       # [B, L/2, filters]
+
+
+class AttentionPooling(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.score = nn.Linear(dim, 1)
+
+    def forward(self, h, mask=None):
+        # h: [B, L, D]
+        s = self.score(h).squeeze(-1)          # [B, L]
+        if mask is not None:
+            s = s.masked_fill(mask == 0, -1e9) # padding 位置不参与
+        a = torch.softmax(s, dim=1)            # [B, L]
+        z = torch.bmm(a.unsqueeze(1), h).squeeze(1)  # [B, D]
+        return z, a
+
+
+class BiGRUAttentionClassifier(nn.Module):
+    def __init__(self, vocab_size=5, embed_dim=32, hidden=64, num_classes=1):
+        super().__init__()
+        self.encoder = DNAEncoder(vocab_size, embed_dim)
+        self.cnn = CNNBlock(embed_dim, filters=64, kernel=8)
+        self.gru = nn.GRU(64, hidden, batch_first=True, bidirectional=True)
+        self.attn = AttentionPooling(hidden * 2)
+        self.head = nn.Sequential(
+            nn.Linear(hidden * 2, 64),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(64, num_classes),
+        )
+
+    def forward(self, x, mask=None):
+        x = self.encoder(x)            # [B, L, d]
+        x = self.cnn(x)                # [B, L/2, 64]
+        h, _ = self.gru(x)             # [B, L/2, 2H]
+        z, a = self.attn(h, mask)      # [B, 2H], [B, L/2]
+        logits = self.head(z)          # [B, C]
+        return logits, a</code></pre>
+
+      <div class="callout warn">
+        <div class="callout-title">变长序列的坑</div>
+        <p>上面的 <code>mask</code> 是池化后长度的 mask。如果你用 padding + CNN + MaxPool，mask 也要跟着池化（例如 <code>F.max_pool1d</code>），否则 attention 会把 padding 位置当成真实碱基。更稳妥的做法是先用 <code>pack_padded_sequence</code> 过 Bi-GRU，再对有效位置做 attention。<span class="tag inf">推断</span></p>
+      </div>
+
+      <h3>第 5 步：用玩具数据把模型跑通</h3>
+      <p>不要一上来就用真实基因组。先造一个“标签由某段 motif 决定”的玩具任务，确认模型能过拟合。</p>
+      <pre><code># 1. 造数据：1000 条长度 200 的序列，标签由第 90–110 位决定
+x = torch.randint(1, 5, (1000, 200))          # 1..4 = A/C/G/T
+y = (x[:, 90:110].float().mean(dim=1) &gt; 2.5).float()
+
+# 2. 模型 / 损失 / 优化器
+model = BiGRUAttentionClassifier()
+loss_fn = nn.BCEWithLogitsLoss()
+opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+
+# 3. 训练循环
+model.train()
+for epoch in range(20):
+    logits, attn = model(x)                   # [B,1], [B,L/2]
+    loss = loss_fn(logits.squeeze(-1), y)
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+    if epoch % 5 == 0:
+        print(epoch, loss.item())</code></pre>
+      <p>如果 20 个 epoch 内 loss 没有明显下降，不要调参，先查形状、mask、损失函数和标签。能过拟合 1000 条玩具数据，才说明搭建是对的。</p>
+
+      <h3>第 6 步：六篇论文分别改了这个骨架的哪里</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>论文</th><th>编码</th><th>局部模块</th><th>序列模块</th><th>Attention</th><th>输出头</th></tr></thead>
+          <tbody>
+            <tr><td><strong>EPIVAN</strong></td><td>6-mer + dna2vec 100 维</td><td>CNN 64 filters、k=40、pool=20</td><td>Bi-GRU 50，增强子/启动子特征在时间轴拼接</td><td>additive attention，dim=50，Bi-GRU 之后</td><td>Dense 1 + sigmoid</td></tr>
+            <tr><td><strong>DeepGRP</strong></td><td>5 维 one-hot（含 N）+ 反向互补</td><td>无 CNN</td><td>共享单向 GRU 60，分别跑正链/反链，取平均</td><td>additive attention，query=最终隐藏状态平均；输出 repeat + concat</td><td>逐位置 Dense 5 + softmax</td></tr>
+            <tr><td><strong>HD-6mAPred</strong></td><td>one-hot / EIIP / ENAC / NCP 多编码</td><td>CNN 分支（NCP+ENAC）</td><td>BiGRU 分支（ENAC+one-hot+NCP）</td><td>跨分支 attention，query=BiGRU，key/value=CNN，dim=16</td><td>Dense 1 + sigmoid</td></tr>
+            <tr><td><strong>DPNN-ac4C</strong></td><td>PseKNC + 整数 Embedding 512</td><td>CNN 路径 + self-attention</td><td>2 层 BiGRU 512 + self-attention</td><td>两条路径各一个 8 头 self-attention</td><td>MLP + sigmoid</td></tr>
+            <tr><td><strong>MFPred</strong></td><td>k-mer / word2vec / NCP-DN / GCN</td><td>ResNet_SE</td><td>Dynamic Bi-GRU</td><td>无 attention</td><td>多分类头</td></tr>
+            <tr><td><strong>KEGRU</strong></td><td>k-mer + word2vec</td><td>无 CNN</td><td>深层 BiGRU</td><td>无 attention</td><td>二分类头</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>第 7 步：推荐的搭建与调试顺序</h3>
+      <ol>
+        <li><strong>先搭 CNN + 分类头</strong>，不做 Bi-GRU 和 attention，确认数据管线、标签、loss 正常。</li>
+        <li><strong>加 Bi-GRU</strong>，保持其他不变，观察验证集指标是否变化。如果变差，先查形状和 padding。</li>
+        <li><strong>把 mean pooling 换成 attention</strong>，对比同一 seed 下的指标和注意力权重分布。</li>
+        <li><strong>加 mask / 反向互补 / 类别权重</strong>，每次只加一个，记录变化。</li>
+        <li><strong>最后才调超参</strong>（hidden、层数、dropout、lr），不要一开始就网格搜索。</li>
+      </ol>
+
+      <div class="callout good">
+        <div class="callout-title">搭建时最常见的 6 个错误</div>
+        <p>① Conv1d 忘记 <code>transpose</code>，把 <code>[B,L,d]</code> 直接喂进去；② attention 的 softmax 沿 batch 维而不是序列维；③ 模型里先 sigmoid，外面又用 <code>BCEWithLogitsLoss</code>；④ padding 位置没 mask，attention 把 0 当成真实碱基；⑤ 变长序列没用 <code>pack_padded_sequence</code>；⑥ 用随机划分而不是按染色体划分，导致数据泄漏。</p>
       </div>
     </section>
 
